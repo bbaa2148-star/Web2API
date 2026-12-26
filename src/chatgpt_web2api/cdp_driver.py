@@ -1497,15 +1497,28 @@ class CDPDriver:
         """
         import time as _time
 
+        # ChatGPT DOM 2026-12: data-message-author-role may be absent; the
+        # role label is now exposed through assistant-response and
+        # conversation-role attributes. Keep legacy selectors as first choice.
         selector = (
-            "document.querySelectorAll("
-            "'[data-message-author-role=\"assistant\"]'"
-            ").length"
+            "(function() {"
+            "  var legacy = document.querySelectorAll("
+            "    '[data-message-author-role=\"assistant\"]').length;"
+            "  if (legacy > 0) return String(legacy);"
+            "  var resp = document.querySelectorAll('[data-chatgpt-assistant-response]').length;"
+            "  if (resp > 0) return String(resp);"
+            "  return String(document.querySelectorAll('[data-conversation-role=\"assistant\"]').length);"
+            "})()"
         )
         user_selector = (
-            "document.querySelectorAll("
-            "'[data-message-author-role=\"user\"]'"
-            ").length"
+            "(function() {"
+            "  var legacy = document.querySelectorAll("
+            "    '[data-message-author-role=\"user\"]').length;"
+            "  if (legacy > 0) return String(legacy);"
+            "  return String(document.querySelectorAll("
+            "    '[data-conversation-role=\"user\"],"
+            "     [data-transcript-key^=\"user-message\"]').length);"
+            "})()"
         )
         max_attempts = 3
         for attempt in range(1, max_attempts + 1):
@@ -1610,7 +1623,9 @@ class CDPDriver:
                 result = await self._js_strict(
                     "(function() {"
                     "  var userMsgs = document.querySelectorAll("
-                    "    '[data-message-author-role=\"user\"]').length;"
+                    "    '[data-message-author-role=\"user\"],"
+                    "     [data-conversation-role=\"user\"],"
+                    "     [data-transcript-key^=\"user-message\"]').length;"
                     f"  var composer = document.querySelector('{COMPOSER_SELECTOR}')"
                     f"       || document.querySelector('{COMPOSER_FALLBACK_SELECTOR}');"
                     "  var composerPresent = !!composer;"
@@ -1868,17 +1883,21 @@ class CDPDriver:
             ):
                 yield chunk
 
-            # Wait for URL to become /c/{id}
+            # Wait for URL to become a real /c/{id}. ChatGPT may first set
+            # an optimistic /c/local-chatgpt:<uuid> placeholder; backend
+            # conversation APIs reject that temporary identifier.
             conv_id = ""
-            for _ in range(30):
+            for _ in range(60):
                 try:
                     url = await self._js_strict("window.location.href")
                 except CDPJSError:
                     await asyncio.sleep(0.5)
                     continue
                 if "/c/" in url:
-                    conv_id = url.split("/c/")[1].split("/")[0].split("?")[0]
-                    break
+                    candidate = url.split("/c/")[1].split("/")[0].split("?")[0]
+                    if not candidate.startswith("local-chatgpt"):
+                        conv_id = candidate
+                        break
                 await asyncio.sleep(0.5)
 
             if conv_id:
@@ -1893,6 +1912,18 @@ class CDPDriver:
                 last_status = "not_ready"
                 last_diagnostic = {}
                 for _ in range(60):
+                    # If the URL still carries the optimistic id, switch to
+                    # the real server id as soon as ChatGPT rewrites it.
+                    if conv_id.startswith("local-chatgpt"):
+                        try:
+                            url = await self._js_strict("window.location.href")
+                        except CDPJSError:
+                            url = ""
+                        if "/c/" in (url or ""):
+                            candidate = url.split("/c/")[1].split("/")[0].split("?")[0]
+                            if not candidate.startswith("local-chatgpt"):
+                                conv_id = candidate
+                                self._current_conv_id = conv_id
                     result = await self._fetch_text_for_turn(conv_id, turn_anchor)
                     last_status = result.status
                     last_diagnostic = result.diagnostic or {}
