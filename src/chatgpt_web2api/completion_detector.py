@@ -475,7 +475,8 @@ class CompletionDetector:
                 result = await d._js_strict(
                     "(function() {"
                     "  var msgs = document.querySelectorAll('[data-message-author-role=\"assistant\"]');"
-                    "  if (!msgs.length) msgs = document.querySelectorAll('[data-chatgpt-assistant-response]');"
+                    "  var isNewDom = !msgs.length;"
+                    "  if (isNewDom) msgs = document.querySelectorAll('[data-chatgpt-assistant-response]');"
                     "  if (!msgs.length) return JSON.stringify({text:'', md_text:'', html_len:0, child_count:0, has_action:false, is_thinking:false});"
                     "  var last = msgs[msgs.length - 1];"
                     "  var body = last.querySelector('[data-response-body]') || last;"
@@ -492,7 +493,7 @@ class CompletionDetector:
                     "  var rawText = (body.innerText || '').trim();"
                     # Strip a leading "Thinking..." / "Thought for …" reasoning
                     # label so the innerText fallback can't leak it as a delta.
-                    "  var text = mdText || rawText.replace(/^Think(ing|\\s+for)[^\\n]*\\n?/i, '');"
+                    "  var text = isNewDom ? (last.hasAttribute('data-final-response') ? mdText : '') : (mdText || rawText.replace(/^Think(ing|\\s+for)[^\\n]*\\n?/i, ''));"
                     "  var html_len = last.innerHTML.length;"
                     "  var child_count = last.children.length;"
                     # has_action: the per-turn copy/feedback action row appears
