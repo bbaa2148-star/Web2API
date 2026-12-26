@@ -1754,24 +1754,80 @@ class CDPDriver:
         raise RuntimeError('ChatGPT did not confirm the selected file attachments; message was not sent')
 
     async def generate_image(self, prompt: str, timeout: float = 180) -> tuple[bytes, str]:
-        """Generate and retrieve a new image from the authenticated ChatGPT tab."""
-        baseline=await self._js('JSON.stringify([...document.querySelectorAll("img")].map(e=>e.currentSrc||e.src).filter(Boolean))',timeout=8)
-        try: old=set(json.loads(baseline or '[]'))
-        except Exception: old=set()
-        full_prompt="Create an image from this prompt. Return the generated image in the ChatGPT UI, not a text description.\n\n"+prompt.strip()
-        async for _chunk in self.send_and_stream(full_prompt,timeout=timeout): pass
-        deadline=time.monotonic()+timeout
-        while time.monotonic()<deadline:
-            payload=await self._js("""(async()=>{const imgs=[...document.querySelectorAll("img[src*='/backend-api/estuary/content'], [data-message-author-role=assistant] img, img[alt^='Generated image']")];for(const e of imgs.reverse()){const src=e.currentSrc||e.src;if(!src||e.naturalWidth<256||e.naturalHeight<256)continue;const r=await fetch(src);if(!r.ok)continue;const b=await r.blob();const a=await new Promise((resolve,reject)=>{const fr=new FileReader();fr.onload=()=>resolve(fr.result);fr.onerror=reject;fr.readAsDataURL(b)});return JSON.stringify({data:a,src});}return '';})()""",timeout=20)
-            if payload:
-                try:
-                    item=json.loads(payload)
-                    if item.get('src') not in old and item.get('data','').startswith('data:image/'):
-                        import base64
-                        header,encoded=item['data'].split(',',1); return base64.b64decode(encoded),header[5:].split(';',1)[0]
-                except Exception: pass
+        """Generate and retrieve a new image from the authenticated ChatGPT tab.
+
+        Image-only turns may complete without a text response. Do not route
+        these through the text completion detector; wait for a newly rendered,
+        full-resolution assistant image and retrieve that exact image instead.
+        """
+        import base64
+
+        self._assert_owned_tab_required()
+        baseline_raw = await self._js(
+            'JSON.stringify([...document.querySelectorAll("img")].map(e=>e.currentSrc||e.src).filter(Boolean))',
+            timeout=8,
+        )
+        try:
+            baseline = set(json.loads(baseline_raw or "[]"))
+        except Exception:
+            baseline = set()
+
+        # Establish the send baseline and use the same verified composer path
+        # as ordinary messages, without waiting for a text-only completion.
+        await self._read_assistant_count_baseline()
+        image_prompt = (
+            "Create an image from this prompt. Return the generated image in the ChatGPT UI, "
+            "not a text description.\n\n" + prompt.strip()
+        )
+        await self.type_message(image_prompt)
+        await self.click_send()
+        acknowledged = await self._verify_send_acknowledged()
+        if acknowledged is False:
+            raise SendReadinessError(
+                "Image prompt was not acknowledged by ChatGPT; refusing to wait for an unrelated image."
+            )
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            raw = await self._js(
+                """(() => {
+                  const imgs = [...document.querySelectorAll(
+                    '[data-chatgpt-assistant-response] img, [data-message-author-role=assistant] img, img[alt^="Generated image"]'
+                  )];
+                  return JSON.stringify(imgs.map(e => ({src:e.currentSrc||e.src, w:e.naturalWidth||0, h:e.naturalHeight||0, alt:e.alt||''})));
+                })()""",
+                timeout=8,
+            )
+            try:
+                candidates = json.loads(raw or "[]")
+            except Exception:
+                candidates = []
+            chosen = next(
+                (item for item in reversed(candidates)
+                 if item.get("src") and item["src"] not in baseline
+                 and item.get("w", 0) >= 256 and item.get("h", 0) >= 256),
+                None,
+            )
+            if chosen:
+                src = chosen["src"]
+                if src.startswith("data:image/"):
+                    header, encoded = src.split(",", 1)
+                    return base64.b64decode(encoded), header[5:].split(";", 1)[0]
+                expression = (
+                    "(async()=>{const src=" + json.dumps(src) + ";"
+                    "const r=await fetch(src);if(!r.ok)throw new Error('image fetch HTTP '+r.status);"
+                    "const b=await r.blob();const data=await new Promise((resolve,reject)=>{"
+                    "const f=new FileReader();f.onload=()=>resolve(f.result);f.onerror=reject;f.readAsDataURL(b)});"
+                    "return data;})()"
+                )
+                data_url = await self._js_strict(expression, timeout=30)
+                if not data_url.startswith("data:image/") or "," not in data_url:
+                    raise RuntimeError("ChatGPT generated image could not be converted to image data")
+                header, encoded = data_url.split(",", 1)
+                return base64.b64decode(encoded), header[5:].split(";", 1)[0]
             await asyncio.sleep(1)
-        raise RuntimeError('ChatGPT completed without exposing a new generated image')
+
+        raise RuntimeError("ChatGPT did not expose a new full-resolution generated image before timeout")
 
     async def send_and_stream(
         self,
