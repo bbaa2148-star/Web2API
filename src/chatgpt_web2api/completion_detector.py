@@ -478,16 +478,18 @@ class CompletionDetector:
                     "  if (!msgs.length) msgs = document.querySelectorAll('[data-chatgpt-assistant-response]');"
                     "  if (!msgs.length) return JSON.stringify({text:'', md_text:'', html_len:0, child_count:0, has_action:false, is_thinking:false});"
                     "  var last = msgs[msgs.length - 1];"
-                    # Text: the clean answer lives in ``.markdown`` textContent.
+                    "  var body = last.querySelector('[data-response-body]') || last;"
+                    # Text: prefer the response body, excluding the new DOM's
+                    # screen-reader-only 'ChatGPT said:' heading.
                     # It's empty during streaming and populates as the turn
                     # settles — so we ALSO capture ``innerText`` (populated
                     # during streaming) as a fallback. innerText includes the
                     # reasoning UI label ("Thinking.../Thought for N seconds"),
                     # so md_text is captured SEPARATELY and Python prefers it;
                     # the innerText fallback is trimmed of the leading label.
-                    "  var md = last.querySelector('.markdown, [data-dil-response], [data-markdown-text-style]');"
+                    "  var md = body.querySelector('.markdown, [data-dil-response], [data-markdown-text-style]');"
                     "  var mdText = md ? (md.innerText || md.textContent || '') : '';"
-                    "  var rawText = (last.innerText || '').trim();"
+                    "  var rawText = (body.innerText || '').trim();"
                     # Strip a leading "Thinking..." / "Thought for …" reasoning
                     # label so the innerText fallback can't leak it as a delta.
                     "  var text = mdText || rawText.replace(/^Think(ing|\\s+for)[^\\n]*\\n?/i, '');"
