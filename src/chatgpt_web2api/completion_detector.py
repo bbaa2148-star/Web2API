@@ -377,7 +377,7 @@ class CompletionDetector:
 
             try:
                 raw = await d._js_strict(
-                    "document.querySelectorAll('[data-message-author-role=\"assistant\"]').length"
+                    "(document.querySelectorAll('[data-message-author-role=\"assistant\"]').length || document.querySelectorAll('[data-chatgpt-assistant-response]').length)"
                 )
                 current_count = int(raw or 0)
             except CDPJSError:
@@ -475,6 +475,7 @@ class CompletionDetector:
                 result = await d._js_strict(
                     "(function() {"
                     "  var msgs = document.querySelectorAll('[data-message-author-role=\"assistant\"]');"
+                    "  if (!msgs.length) msgs = document.querySelectorAll('[data-chatgpt-assistant-response]');"
                     "  if (!msgs.length) return JSON.stringify({text:'', md_text:'', html_len:0, child_count:0, has_action:false, is_thinking:false});"
                     "  var last = msgs[msgs.length - 1];"
                     # Text: the clean answer lives in ``.markdown`` textContent.
@@ -484,8 +485,8 @@ class CompletionDetector:
                     # reasoning UI label ("Thinking.../Thought for N seconds"),
                     # so md_text is captured SEPARATELY and Python prefers it;
                     # the innerText fallback is trimmed of the leading label.
-                    "  var md = last.querySelector('.markdown');"
-                    "  var mdText = md ? (md.textContent || '') : '';"
+                    "  var md = last.querySelector('.markdown, [data-dil-response], [data-markdown-text-style]');"
+                    "  var mdText = md ? (md.innerText || md.textContent || '') : '';"
                     "  var rawText = (last.innerText || '').trim();"
                     # Strip a leading "Thinking..." / "Thought for …" reasoning
                     # label so the innerText fallback can't leak it as a delta.
@@ -519,7 +520,7 @@ class CompletionDetector:
                     '            [data-testid*="turn-action-button"],'
                     '            [data-testid*="copy"],'
                     '            [data-testid*="response-turn"]\';'
-                    "  var has_action = (function() {"
+                    "  var has_action = last.hasAttribute('data-final-response') || (function() {"
                     "    var lastRect = last.getBoundingClientRect();"
                     "    var scope = last;"
                     "    for (var d = 0; scope && d <= 8; d++, scope = scope.parentElement) {"
