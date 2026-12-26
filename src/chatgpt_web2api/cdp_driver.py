@@ -1739,9 +1739,9 @@ class CDPDriver:
         await asyncio.sleep(0.35)
         await self._js("""(() => { const labels=['Add photos & files','Add files','Upload from computer']; for(const e of document.querySelectorAll('[role=menuitem],button,[role=button]')){const t=(e.innerText||e.getAttribute('aria-label')||'').trim();if(labels.some(x=>t===x)){e.click();return true;}} return false; })()""", timeout=5)
         await asyncio.sleep(0.4)
-        doc=await self._cdp('DOM.getDocument',{'depth':-1,'pierce':True},timeout=timeout); root_id=doc.get('root',{}).get('nodeId')
+        doc=await self._cdp('DOM.getDocument',{'depth':-1,'pierce':True},timeout=timeout); root_id=doc.get('result',{}).get('root',{}).get('nodeId')
         if not root_id: raise RuntimeError('Could not inspect ChatGPT DOM for file input')
-        result=await self._cdp('DOM.querySelector',{'nodeId':root_id,'selector':"input[type='file']"},timeout=timeout); node_id=result.get('nodeId')
+        result=await self._cdp('DOM.querySelector',{'nodeId':root_id,'selector':"input[type='file']"},timeout=timeout); node_id=result.get('result',{}).get('nodeId')
         if not node_id: raise RuntimeError('ChatGPT file input was not found after opening attachment menu')
         await self._cdp('DOM.setFileInputFiles',{'nodeId':node_id,'files':file_paths},timeout=timeout)
         names=[p.rsplit('/',1)[-1] for p in file_paths]; deadline=time.monotonic()+timeout
