@@ -29,9 +29,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import binascii
 import json
 import logging
 import os
+import shutil
+import tempfile
 import sys
 import urllib.request
 import urllib.error
@@ -110,6 +114,10 @@ class ChatCompletionInput(BaseModel):
             "Pass a specific ID to resume a particular conversation."
         ),
     )
+    attachments: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="Optional files to upload before sending. Each item: filename, mime_type, content_base64. Max 10 files, 20 MB each, 40 MB total.",
+    )
     project_id: str | None = Field(
         default=None,
         description=(
@@ -119,6 +127,12 @@ class ChatCompletionInput(BaseModel):
             "Use list_projects to discover available projects."
         ),
     )
+
+
+class GenerateImageInput(BaseModel):
+    prompt: str = Field(description="Image prompt to generate using the authenticated ChatGPT web session")
+    model: str = Field(default="auto", description="Optional ChatGPT model slug")
+    project_id: str | None = Field(default=None, description="Optional ChatGPT project ID")
 
 
 class ListModelsInput(BaseModel):
@@ -297,6 +311,7 @@ class ChatWithGptInput(BaseModel):
 class ToolName(str, Enum):
     # Core chat
     CHAT_COMPLETION = "chat_completion"
+    GENERATE_IMAGE = "generate_image"
     # Discovery
     LIST_MODELS = "list_models"
     LIST_PROJECTS = "list_projects"
@@ -344,6 +359,9 @@ MODEL_ITEM = {
     },
     "required": ["id", "title"],
 }
+
+GENERATE_IMAGE_OUTPUT = {"type":"object","properties":{"b64_json":{"type":"string"},"mime_type":{"type":"string"},"revised_prompt":{"type":"string"}},"required":["b64_json","mime_type"]}
+
 
 LIST_MODELS_OUTPUT = {
     "type": "object",
@@ -696,6 +714,7 @@ _transport: str = "stdio"
 _MUTATING_TOOLS = frozenset(
     {
         ToolName.CHAT_COMPLETION.value,
+        ToolName.GENERATE_IMAGE.value,
         ToolName.CHAT_WITH_GPT.value,
         ToolName.DELETE_CONVERSATION.value,
         ToolName.CREATE_PROJECT.value,
@@ -728,6 +747,32 @@ async def _notify(on_progress: ProgressCallback | None, message: str) -> None:
         await on_progress(message)
     except Exception:
         logger.debug("progress notification dropped", exc_info=True)
+
+
+def _materialize_mcp_attachments(items: list[dict]) -> tuple[list[str], str | None]:
+    if not items: return [], None
+    if len(items) > 10: raise ValueError("A maximum of 10 attachments is allowed")
+    allowed={"image/png","image/jpeg","image/webp","image/gif","application/pdf","text/plain","text/markdown","text/csv","application/json","application/rtf","text/rtf","application/vnd.openxmlformats-officedocument.wordprocessingml.document","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet","application/vnd.openxmlformats-officedocument.presentationml.presentation"}
+    root=tempfile.mkdtemp(prefix="web2api-mcp-upload-"); paths=[]; total=0
+    try:
+        for i,item in enumerate(items,1):
+            mime=str(item.get("mime_type") or "application/octet-stream").lower()
+            if mime not in allowed: raise ValueError(f"Unsupported attachment MIME type: {mime}")
+            encoded=item.get("content_base64")
+            if not isinstance(encoded,str): raise ValueError("content_base64 is required for every attachment")
+            try: data=base64.b64decode(encoded,validate=True)
+            except (binascii.Error,ValueError) as exc: raise ValueError("Invalid attachment base64") from exc
+            if not data: raise ValueError("Attachment cannot be empty")
+            if len(data)>20*1024*1024: raise ValueError("Each attachment must be 20 MB or smaller")
+            total+=len(data)
+            if total>40*1024*1024: raise ValueError("Combined attachments must be 40 MB or smaller")
+            name=os.path.basename(str(item.get("filename") or f"attachment-{i}")); name="".join(c if c.isalnum() or c in "._- " else "_" for c in name).strip(" .") or f"attachment-{i}"
+            path=os.path.join(root,name)
+            with open(path,"wb") as f: f.write(data)
+            paths.append(path)
+        return paths,root
+    except Exception:
+        shutil.rmtree(root,ignore_errors=True); raise
 
 
 async def do_chat_completion(
@@ -789,25 +834,41 @@ async def do_chat_completion(
         if config is not None
         else None
     )
-    async for chunk in driver.send_and_stream(
-        full_text, timeout=120, budgets=_budgets, model=validated.model,
-    ):
-        if chunk.delta:
-            full_response += chunk.delta
-            chunk_count += 1
-            if chunk_count == 1:
-                await _notify(on_progress, "Assistant is responding…")
-            elif chunk_count % _PROGRESS_EVERY_N_CHUNKS == 0:
-                await _notify(on_progress, f"Streaming… {len(full_response)} chars")
-        if chunk.finish_reason:
-            conv_id = driver._current_conv_id or ""
-            await _notify(on_progress, "Finalizing…")
+    attachment_paths, attachment_dir = _materialize_mcp_attachments(validated.attachments)
+    try:
+        async for chunk in driver.send_and_stream(
+            full_text, timeout=120, budgets=_budgets, model=validated.model, attachments=attachment_paths,
+        ):
+            if chunk.delta:
+                full_response += chunk.delta
+                chunk_count += 1
+                if chunk_count == 1:
+                    await _notify(on_progress, "Assistant is responding…")
+                elif chunk_count % _PROGRESS_EVERY_N_CHUNKS == 0:
+                    await _notify(on_progress, f"Streaming… {len(full_response)} chars")
+            if chunk.finish_reason:
+                conv_id = driver._current_conv_id or ""
+                await _notify(on_progress, "Finalizing…")
+    finally:
+        if attachment_dir: shutil.rmtree(attachment_dir, ignore_errors=True)
 
     return {
         "content": full_response,
         "model": validated.model,
         "conversation_id": conv_id,
     }
+
+
+async def do_generate_image(driver: CDPDriver, args: dict, config: Config | None = None) -> dict:
+    validated = GenerateImageInput(**args)
+    if not validated.prompt.strip(): raise ValueError("prompt is required")
+    if validated.model and validated.model != "auto":
+        selected = await driver.select_model(validated.model)
+        if not selected: logger.warning("Could not select image model %s; using active model", validated.model)
+    project_id = validated.project_id or (config.chatgpt.default_project_id if config else None)
+    await driver.navigate_new_chat(gizmo_id=project_id)
+    image_bytes, mime = await driver.generate_image(validated.prompt.strip(), timeout=(config.server.request_timeout if config else 180))
+    return {"b64_json":base64.b64encode(image_bytes).decode("ascii"),"mime_type":mime,"revised_prompt":validated.prompt}
 
 
 async def do_list_models(driver: CDPDriver) -> dict:
@@ -1084,6 +1145,14 @@ def _build_tools() -> list[mcp_types.Tool]:
                 idempotentHint=False,
                 openWorldHint=True,
             ),
+        ),
+        mcp_types.Tool(
+            name=ToolName.GENERATE_IMAGE.value,
+            title="Generate Image",
+            description="Generate an image through the logged-in ChatGPT web session and return the actual image bytes as base64 (b64_json) with its MIME type. This operation creates one image and is not automatically retried.",
+            inputSchema=GenerateImageInput.model_json_schema(),
+            outputSchema=GENERATE_IMAGE_OUTPUT,
+            annotations=mcp_types.ToolAnnotations(title="Generate Image", readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True),
         ),
         # ── Core: Discovery ──────────────────────────────────
         mcp_types.Tool(
@@ -1449,6 +1518,9 @@ def _format_tool_result(name: str, result) -> object:
     payload shapes for the same tool + result.
     """
     # chat_completion and chat_with_gpt return both text + structured output
+    if name == ToolName.GENERATE_IMAGE.value:
+        text_content = [mcp_types.TextContent(type="text", text=f"Image generated successfully ({result.get('mime_type', 'image')}), encoded in b64_json.")]
+        return text_content, result
     if name in (ToolName.CHAT_COMPLETION.value, ToolName.CHAT_WITH_GPT.value):
         text_content = [mcp_types.TextContent(type="text", text=result["content"])]
         return text_content, result
@@ -1697,6 +1769,7 @@ def create_server() -> Server:
         """Build a tool handler bound to a specific driver (singleton or leased)."""
         handlers = {
             ToolName.CHAT_COMPLETION.value: lambda: do_chat_completion(driver, arguments, _config, on_progress),
+            ToolName.GENERATE_IMAGE.value: lambda: do_generate_image(driver, arguments, _config),
             ToolName.LIST_MODELS.value: lambda: do_list_models(driver),
             ToolName.LIST_PROJECTS.value: lambda: do_list_projects(driver),
             ToolName.GET_CONVERSATION.value: lambda: do_get_conversation(driver, arguments),
@@ -1774,6 +1847,7 @@ def create_server() -> Server:
             ToolName.CHAT_COMPLETION.value: lambda: do_chat_completion(
                 _driver, arguments, _config, on_progress
             ),
+            ToolName.GENERATE_IMAGE.value: lambda: do_generate_image(_driver, arguments, _config),
             ToolName.LIST_MODELS.value: lambda: do_list_models(_driver),
             ToolName.LIST_PROJECTS.value: lambda: do_list_projects(_driver),
             ToolName.GET_CONVERSATION.value: lambda: do_get_conversation(_driver, arguments),

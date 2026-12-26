@@ -1717,6 +1717,47 @@ class CDPDriver:
                 conversation_id_at_capture=conv_id,
             )
 
+    async def attach_files(self, file_paths: list[str], timeout: float = 20) -> None:
+        """Attach local files to the active ChatGPT composer using CDP."""
+        if not file_paths: return
+        await self._js("""(() => { const sels=["button[data-testid='composer-plus-btn']","button[aria-label*='Add files and more']","button[aria-label*='Attach']","button[aria-label*='Add files']"]; for(const s of sels){const e=document.querySelector(s);if(e){e.click();return true;}} return false; })()""", timeout=8)
+        await asyncio.sleep(0.35)
+        await self._js("""(() => { const labels=['Add photos & files','Add files','Upload from computer']; for(const e of document.querySelectorAll('[role=menuitem],button,[role=button]')){const t=(e.innerText||e.getAttribute('aria-label')||'').trim();if(labels.some(x=>t===x)){e.click();return true;}} return false; })()""", timeout=5)
+        await asyncio.sleep(0.4)
+        doc=await self._cdp('DOM.getDocument',{'depth':-1,'pierce':True},timeout=timeout); root_id=doc.get('root',{}).get('nodeId')
+        if not root_id: raise RuntimeError('Could not inspect ChatGPT DOM for file input')
+        result=await self._cdp('DOM.querySelector',{'nodeId':root_id,'selector':"input[type='file']"},timeout=timeout); node_id=result.get('nodeId')
+        if not node_id: raise RuntimeError('ChatGPT file input was not found after opening attachment menu')
+        await self._cdp('DOM.setFileInputFiles',{'nodeId':node_id,'files':file_paths},timeout=timeout)
+        names=[p.rsplit('/',1)[-1] for p in file_paths]; deadline=time.monotonic()+timeout
+        while time.monotonic()<deadline:
+            state=await self._js("""(() => {const inputs=[...document.querySelectorAll('input[type=file]')];const selected=inputs.flatMap(i=>[...i.files].map(f=>f.name));const text=(document.body?.innerText||'').slice(-5000);return JSON.stringify({selected,text});})()""",timeout=8)
+            try: info=json.loads(state or '{}')
+            except Exception: info={'selected':[],'text':state}
+            if all(n in info.get('selected',[]) or n in info.get('text','') for n in names): return
+            await asyncio.sleep(0.4)
+        raise RuntimeError('ChatGPT did not confirm the selected file attachments; message was not sent')
+
+    async def generate_image(self, prompt: str, timeout: float = 180) -> tuple[bytes, str]:
+        """Generate and retrieve a new image from the authenticated ChatGPT tab."""
+        baseline=await self._js('JSON.stringify([...document.querySelectorAll("img")].map(e=>e.currentSrc||e.src).filter(Boolean))',timeout=8)
+        try: old=set(json.loads(baseline or '[]'))
+        except Exception: old=set()
+        full_prompt="Create an image from this prompt. Return the generated image in the ChatGPT UI, not a text description.\n\n"+prompt.strip()
+        async for _chunk in self.send_and_stream(full_prompt,timeout=timeout): pass
+        deadline=time.monotonic()+timeout
+        while time.monotonic()<deadline:
+            payload=await self._js("""(async()=>{const imgs=[...document.querySelectorAll("img[src*='/backend-api/estuary/content'], [data-message-author-role=assistant] img, img[alt^='Generated image']")];for(const e of imgs.reverse()){const src=e.currentSrc||e.src;if(!src||e.naturalWidth<256||e.naturalHeight<256)continue;const r=await fetch(src);if(!r.ok)continue;const b=await r.blob();const a=await new Promise((resolve,reject)=>{const fr=new FileReader();fr.onload=()=>resolve(fr.result);fr.onerror=reject;fr.readAsDataURL(b)});return JSON.stringify({data:a,src});}return '';})()""",timeout=20)
+            if payload:
+                try:
+                    item=json.loads(payload)
+                    if item.get('src') not in old and item.get('data','').startswith('data:image/'):
+                        import base64
+                        header,encoded=item['data'].split(',',1); return base64.b64decode(encoded),header[5:].split(';',1)[0]
+                except Exception: pass
+            await asyncio.sleep(1)
+        raise RuntimeError('ChatGPT completed without exposing a new generated image')
+
     async def send_and_stream(
         self,
         text: str,
@@ -1724,6 +1765,7 @@ class CDPDriver:
         *,
         budgets=None,
         model: str | None = None,
+        attachments: list[str] | None = None,
     ) -> AsyncIterator[StreamChunk]:
         """Send a message and yield streaming response chunks.
 
@@ -1766,6 +1808,9 @@ class CDPDriver:
             )
 
         try:
+            # Attachments are selected and verified before the prompt is sent.
+            if attachments:
+                await self.attach_files(attachments)
             # Type and send.
             await self.type_message(text)
             await self.click_send()

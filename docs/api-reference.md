@@ -21,6 +21,7 @@ POST /v1/chat/completions
 | `stream` | boolean | no | Enable SSE streaming (default: `false`) |
 | `temperature` | float | no | Ignored — ChatGPT controls this |
 | `max_tokens` | int | no | Ignored — ChatGPT controls this |
+| `attachments` | array | no | Base64 files uploaded before the message. Each item: `filename`, `mime_type`, `content_base64`. Up to 10 files; 20 MB each, 40 MB total. |
 
 **Response (non-streaming):**
 
@@ -48,6 +49,37 @@ data: {"id":"conv-abc123","object":"chat.completion.chunk","choices":[{"delta":{
 data: [DONE]
 ```
 
+### File Attachments
+
+Send files with the chat request using a top-level `attachments` array. Files must be base64 encoded; remote URLs and local filesystem paths are not accepted.
+
+```json
+{
+  "model": "auto",
+  "messages": [{"role": "user", "content": "Summarize this document."}],
+  "attachments": [{
+    "filename": "report.pdf",
+    "mime_type": "application/pdf",
+    "content_base64": "JVBERi0x..."
+  }]
+}
+```
+
+Supported formats include PDF, common image formats, text/Markdown/CSV/JSON, RTF, and Office Open XML documents. Maximum 10 files, 20 MB per file, 40 MB combined. The API deletes temporary upload files after the browser has handled the request.
+
+### Image Generation
+
+```http
+POST /v1/images/generations
+Content-Type: application/json
+```
+
+```json
+{"prompt":"A cinematic watercolor lighthouse at dawn","n":1,"response_format":"b64_json"}
+```
+
+Returns an OpenAI-style `data` array containing `b64_json`, `revised_prompt`, and `mime_type`. The browser must be logged into ChatGPT. Only one image per request and `b64_json` response format are supported.
+
 ### Models
 
 ```
@@ -72,8 +104,9 @@ Returns available ChatGPT models:
 
 | Tool | Input | Output |
 |------|-------|--------|
-| `chat_completion` | `message`, `system_prompt?`, `model?`, `conversation_id?`, `project_id?` | Response text + metadata |
+| `chat_completion` | `message`, `system_prompt?`, `model?`, `conversation_id?`, `project_id?`, `attachments?` | Response text + metadata; optional base64 file attachments |
 | `chat_with_gpt` | `gpt_id`, `message` | Response text |
+| `generate_image` | `prompt`, `model?`, `project_id?` | Generated image as base64 + MIME type |
 
 ### Read Operations
 

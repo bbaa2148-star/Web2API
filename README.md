@@ -22,6 +22,7 @@ One command starts a Chrome browser, logs into ChatGPT, and exposes an OpenAI-co
 You have a **ChatGPT Plus subscription** but want to use it programmatically:
 
 - **Build AI agents** that chat with ChatGPT via MCP (Model Context Protocol)
+- **Upload documents and images** to ChatGPT from agents, and return generated images as real files/base64
 - **Use the OpenAI Python SDK** against your ChatGPT account — no separate API key
 - **Access ChatGPT Projects** for persistent memory and custom instructions
 - **Manage memories, conversations, and projects** from code
@@ -175,7 +176,7 @@ reads to propose the corrected payload/selector/parse. `--verify` confirms a
 read-path fix against the live account before you commit it. No AI is bundled —
 the project captures deterministic evidence; the fix is human-applied.
 
-### 🤖 MCP Server (16 Tools for AI Agents)
+### 🤖 MCP Server (17 Tools for AI Agents)
 
 Expose ChatGPT to Claude Desktop, Cursor, Craft Agent, or any MCP client. Two
 transports are supported — **SSE is recommended** for persistent clients like

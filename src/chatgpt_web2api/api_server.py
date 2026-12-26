@@ -10,8 +10,12 @@ Endpoints:
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import json
 import logging
+import os
+import tempfile
 import time
 import uuid
 
@@ -79,9 +83,10 @@ class APIServer:
         self._last_conv_id: str | None = None
         self._last_project_id: str | None = None
 
-        self.app = web.Application(client_max_size=10 * 1024 * 1024)
+        self.app = web.Application(client_max_size=60 * 1024 * 1024)
         self.app.router.add_post("/v1/chat/completions", self._handle_chat)
         self.app.router.add_post("/chat/completions", self._handle_chat)
+        self.app.router.add_post("/v1/images/generations", self._handle_images)
         self.app.router.add_get("/v1/models", self._handle_models)
         self.app.router.add_get("/v1/projects", self._handle_projects)
         self.app.router.add_get("/health", self._handle_health)
@@ -245,6 +250,72 @@ class APIServer:
             projects = []
         return web.json_response({"object": "list", "data": projects})
 
+    @staticmethod
+    def _decode_attachments(body: dict) -> tuple[list[str], str | None, str | None]:
+        """Decode OpenAI-style top-level base64 attachments into private temp files."""
+        items = body.get("attachments") or []
+        if not isinstance(items, list):
+            return [], None, "attachments must be an array"
+        if not items:
+            return [], None, None
+        if len(items) > 10:
+            return [], None, "A maximum of 10 attachments is allowed per request"
+        allowed = {"image/png", "image/jpeg", "image/webp", "image/gif", "application/pdf", "text/plain", "text/markdown", "text/csv", "application/json", "application/rtf", "text/rtf", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "application/vnd.openxmlformats-officedocument.presentationml.presentation"}
+        total = 0; paths = []; directory = tempfile.mkdtemp(prefix="web2api-upload-")
+        try:
+            for i, item in enumerate(items, 1):
+                if not isinstance(item, dict): raise ValueError("Each attachment must be an object")
+                encoded = item.get("content_base64") or item.get("b64_json")
+                mime = str(item.get("mime_type") or item.get("content_type") or "application/octet-stream").lower()
+                if mime not in allowed: raise ValueError(f"Unsupported attachment MIME type: {mime}")
+                if not isinstance(encoded, str): raise ValueError("Attachment content_base64 is required")
+                try: payload = base64.b64decode(encoded, validate=True)
+                except (binascii.Error, ValueError) as exc: raise ValueError("Attachment content is not valid base64") from exc
+                if not payload: raise ValueError("Attachment cannot be empty")
+                if len(payload) > 20 * 1024 * 1024: raise ValueError("Each attachment must be 20 MB or smaller")
+                total += len(payload)
+                if total > 40 * 1024 * 1024: raise ValueError("Combined attachments must be 40 MB or smaller")
+                name = os.path.basename(str(item.get("filename") or f"attachment-{i}" )).replace("\x00", "")
+                name = "".join(c if c.isalnum() or c in "._- " else "_" for c in name).strip(" .") or f"attachment-{i}"
+                path = os.path.join(directory, name)
+                with open(path, "wb") as f: f.write(payload)
+                paths.append(path)
+            return paths, directory, None
+        except Exception as exc:
+            import shutil; shutil.rmtree(directory, ignore_errors=True)
+            return [], None, str(exc)
+
+    async def _handle_images(self, request: web.Request) -> web.Response:
+        if err := self._check_auth(request): return err
+        try: body = await request.json()
+        except Exception: return web.json_response({"error":{"message":"Invalid JSON","type":"invalid_request_error"}},status=400)
+        prompt = body.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            return web.json_response({"error":{"message":"prompt is required","type":"invalid_request_error"}},status=400)
+        if body.get("n", 1) != 1 or body.get("response_format", "b64_json") != "b64_json":
+            return web.json_response({"error":{"message":"Only n=1 and response_format=b64_json are supported","type":"invalid_request_error"}},status=400)
+        try:
+            self._request_count += 1
+            if self._ensure_ready is not None: await self._ensure_ready()
+            await self._check_circuit_or_recover()
+            if self._parallel_tabs: port, key = resolve_mutation_lock(self._driver, True)
+            else: port, key = self._cdp_port, None
+            async with MutationLock(port, key):
+                await self._check_circuit_or_recover()
+                model = body.get("model", self._config.chatgpt.default_model)
+                model_slug = MODEL_MAP.get(model, model)
+                if model_slug and model_slug != "auto":
+                    selected = await self._driver.select_model(model_slug)
+                    if not selected:
+                        logger.warning("Could not select image model '%s'; using active model", model_slug)
+                await self._driver.navigate_new_chat(gizmo_id=body.get("project_id") or self._config.chatgpt.default_project_id)
+                image_bytes, mime = await self._driver.generate_image(prompt.strip(), timeout=self._config.server.request_timeout)
+            self._last_successful_send_at = time.time()
+            return web.json_response({"created":int(time.time()),"data":[{"b64_json":base64.b64encode(image_bytes).decode("ascii"),"revised_prompt":prompt,"mime_type":mime}]})
+        except Exception as exc:
+            logger.exception("Image generation failed: %s", exc)
+            return self._error_response(exc)
+
     async def _handle_chat(self, request: web.Request) -> web.Response:
         if err := self._check_auth(request):
             return err
@@ -332,12 +403,15 @@ class APIServer:
             full_text,
         )
 
-        # On-demand browser lifecycle: launch Chrome and reconnect after idle shutdown.
-        if self._ensure_ready is not None:
-            await self._ensure_ready()
+        attachment_paths, attachment_dir, attachment_error = self._decode_attachments(body)
+        if attachment_error:
+            return web.json_response({"error":{"message":attachment_error,"type":"invalid_request_error"}},status=400)
 
         # Serialize — cross-process lock so MCP + REST don't corrupt each other
         try:
+            # On-demand browser lifecycle: launch Chrome and reconnect after idle shutdown.
+            if self._ensure_ready is not None:
+                await self._ensure_ready()
             # Circuit-open fail-fast (Phase 4 PR2): refuse before touching Chrome
             # if a breaker is open. Placed inside the try so it flows through
             # the except below → _error_response + _last_error, consistent with
@@ -407,14 +481,17 @@ class APIServer:
                     self._last_project_id = project_id
 
                 if stream:
-                    return await self._stream_response(request, model_slug, full_text, timeout)
+                    return await self._stream_response(request, model_slug, full_text, timeout, attachment_paths)
                 else:
-                    return await self._full_response(request, model_slug, full_text, timeout)
+                    return await self._full_response(request, model_slug, full_text, timeout, attachment_paths)
 
         except Exception as e:
             logger.error("Chat error: %s", e, exc_info=True)
             self._last_error = f"{type(e).__name__}: {e}"
             return self._error_response(e)
+        finally:
+            if attachment_dir:
+                import shutil; shutil.rmtree(attachment_dir, ignore_errors=True)
 
     async def _check_circuit_or_recover(self) -> None:
         """Fail-fast if a breaker is open, with one exception: if AUTH_EXPIRED
@@ -540,7 +617,7 @@ class APIServer:
     # ── Response formatters ───────────────────────────────────
 
     async def _full_response(
-        self, request: web.Request, model: str, text: str, timeout: float
+        self, request: web.Request, model: str, text: str, timeout: float, attachments: list[str] | None = None
     ) -> web.Response:
         """Non-streaming: collect all chunks, return one JSON.
 
@@ -557,7 +634,7 @@ class APIServer:
         async def _send_and_collect() -> str:
             collected = ""
             async for chunk in self._driver.send_and_stream(
-                text, timeout=timeout, budgets=budgets, model=model,
+                text, timeout=timeout, budgets=budgets, model=model, attachments=attachments,
             ):
                 collected += chunk.delta
             return collected
@@ -587,7 +664,7 @@ class APIServer:
         )
 
     async def _stream_response(
-        self, request: web.Request, model: str, text: str, timeout: float
+        self, request: web.Request, model: str, text: str, timeout: float, attachments: list[str] | None = None
     ) -> web.Response:
         """Streaming: SSE chunks as they arrive.
 
@@ -668,7 +745,7 @@ class APIServer:
 
         try:
             async for chunk in self._driver.send_and_stream(
-                text, timeout=timeout, budgets=budgets, model=model,
+                text, timeout=timeout, budgets=budgets, model=model, attachments=attachments,
             ):
                 if chunk.delta:
                     await self._send_sse(
