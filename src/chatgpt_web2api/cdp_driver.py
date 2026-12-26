@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 import urllib.parse
@@ -1749,7 +1750,18 @@ class CDPDriver:
             state=await self._js("""(() => {const inputs=[...document.querySelectorAll('input[type=file]')];const selected=inputs.flatMap(i=>[...i.files].map(f=>f.name));const text=(document.body?.innerText||'').slice(-5000);return JSON.stringify({selected,text});})()""",timeout=8)
             try: info=json.loads(state or '{}')
             except Exception: info={'selected':[],'text':state}
-            if all(n in info.get('selected',[]) or n in info.get('text','') for n in names): return
+            if all(n in info.get('selected',[]) or n in info.get('text','') for n in names):
+                total_bytes = sum(os.path.getsize(path) for path in file_paths)
+                # ChatGPT renders the attachment tile before its upload is
+                # necessarily ready to submit. Give the web uploader time to
+                # finish; large files receive a proportionally longer settle.
+                settle_seconds = min(30.0, max(8.0, (total_bytes / (1024 * 1024)) * 1.5))
+                logger.info(
+                    "Attachment previews confirmed; allowing %.1fs for ChatGPT upload completion",
+                    settle_seconds,
+                )
+                await asyncio.sleep(settle_seconds)
+                return
             await asyncio.sleep(0.4)
         raise RuntimeError('ChatGPT did not confirm the selected file attachments; message was not sent')
 
