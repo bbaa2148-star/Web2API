@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import signal
 import sys
 import time
@@ -37,6 +38,10 @@ class Service:
         self._server: APIServer | None = None
         self._runner = None
         self._shutdown_event = asyncio.Event()
+        self._last_activity = time.monotonic()
+        self._idle_task: asyncio.Task | None = None
+        self._wake_lock = asyncio.Lock()
+        self._idle_seconds = max(60, int(os.environ.get("W2A_BROWSER_IDLE_SECONDS", "900")))
 
     async def start(self) -> None:
         """Start the full system."""
@@ -85,13 +90,52 @@ class Service:
             await self._driver.connect()
 
         # 3. API server
-        self._server = APIServer(cfg, self._driver, breakers=self._breakers)
+        self._server = APIServer(cfg, self._driver, breakers=self._breakers, ensure_ready=self.wake_browser)
         self._runner = await self._start_server()
+        self._last_activity = time.monotonic()
+        logger.info("Browser idle manager started (timeout=%ds)", self._idle_seconds)
+        self._idle_task = asyncio.create_task(self._idle_loop())
 
         self._print_banner()
 
         # 4. Wait for shutdown signal
         await self._shutdown_event.wait()
+
+    async def wake_browser(self) -> None:
+        """Ensure the owned Chrome and REST CDP driver are ready; refresh activity."""
+        async with self._wake_lock:
+            self._last_activity = time.monotonic()
+            if self._chrome is None or self._driver is None:
+                raise RuntimeError("Browser lifecycle is not initialized")
+            await self._chrome.ensure_running()
+            if not self._driver.is_connected:
+                logger.info("Reconnecting REST CDP driver after browser wake")
+                await self._driver.connect()
+            self._last_activity = time.monotonic()
+
+    async def _idle_loop(self) -> None:
+        """Close only Chrome after 15 minutes without REST or MCP activity."""
+        while True:
+            try:
+                await asyncio.sleep(10)
+                idle_for = time.monotonic() - self._last_activity
+                if idle_for < self._idle_seconds:
+                    continue
+                logger.info("Browser idle threshold reached (idle_for=%.1fs)", idle_for)
+                if self._chrome and self._chrome._idle_stopped:
+                    continue
+                async with self._wake_lock:
+                    if time.monotonic() - self._last_activity < self._idle_seconds:
+                        continue
+                    if self._driver and self._driver.is_connected:
+                        await self._driver.close()
+                    if self._chrome:
+                        await self._chrome.stop_for_idle()
+                    logger.info("Browser idled out after %ds; REST/MCP listeners remain online", self._idle_seconds)
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                logger.exception("Idle browser shutdown failed")
 
     async def _wait_for_login(self, timeout: int = 300) -> None:
         """Wait for the user to log into ChatGPT in the Chrome window."""
@@ -136,6 +180,14 @@ class Service:
     async def stop(self) -> None:
         """Graceful shutdown."""
         logger.info("Shutting down...")
+
+        if self._idle_task:
+            self._idle_task.cancel()
+            try:
+                await self._idle_task
+            except asyncio.CancelledError:
+                pass
+            self._idle_task = None
 
         if self._runner:
             await self._runner.cleanup()

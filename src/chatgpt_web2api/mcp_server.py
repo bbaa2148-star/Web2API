@@ -33,6 +33,8 @@ import json
 import logging
 import os
 import sys
+import urllib.request
+import urllib.error
 from collections.abc import Awaitable, Callable
 from enum import Enum
 from typing import Any
@@ -1730,11 +1732,32 @@ def create_server() -> Server:
                 pass
         return "excessive consumption" in text.lower() or "too many requests" in text.lower()
 
+    async def _wake_paired_rest_and_reconnect() -> None:
+        """Wake the paired REST-owned Chrome process, then reattach this MCP driver."""
+        if _driver is None:
+            return
+        port = _config.server.port
+        url = f"http://127.0.0.1:{port}/internal/wake"
+        def _post_wake():
+            req = urllib.request.Request(url, data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=60) as response:
+                if response.status != 200:
+                    raise RuntimeError(f"REST browser wake returned HTTP {response.status}")
+                return response.read()
+        await asyncio.to_thread(_post_wake)
+        if not _driver.is_connected:
+            logger.info("Reconnecting MCP CDP driver after on-demand browser wake")
+            await _driver.connect()
+
     @server.call_tool()
     async def call_tool(
         name: str, arguments: dict
     ) -> tuple[list[mcp_types.TextContent], dict] | list[mcp_types.TextContent] | dict:
         """Route tool calls to business logic functions."""
+        # Wake the REST-owned browser before any singleton MCP operation.
+        if _driver_pool is None:
+            await _wake_paired_rest_and_reconnect()
+
         # B1: in pool mode, acquire a session-affine driver lease.
         # In singleton mode, use the global _driver directly (unchanged).
         if _driver_pool is not None:

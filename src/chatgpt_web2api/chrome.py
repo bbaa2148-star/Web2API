@@ -50,6 +50,7 @@ class ChromeProcess:
         # Chrome. Mirrors the driver's ``_owns_target`` pattern (cdp_driver.py):
         # a process that did not create the resource never restarts/kills it.
         self._owns_chrome: bool = False
+        self._idle_stopped: bool = False
 
     # ── Public API ────────────────────────────────────────────
     #
@@ -75,6 +76,7 @@ class ChromeProcess:
         On launch/readiness failure, ownership is dropped and the exception
         re-raised (a fresh process may later elect).
         """
+        self._idle_stopped = False
         # Live local Chrome process: this object owns its lifecycle regardless
         # of CDP state. Must be handled BEFORE the dead-process clear and the
         # foreign-attach branches, otherwise a live process + CDP-down would
@@ -133,6 +135,14 @@ class ChromeProcess:
                 self._owns_chrome = False
                 self._healthy = False
                 raise
+
+    async def stop_for_idle(self) -> None:
+        """Stop an owned browser after the configured idle window without disabling its monitor."""
+        if not self._owns_chrome or self._idle_stopped:
+            return
+        self._idle_stopped = True
+        logger.info("Stopping owned Chrome after idle timeout")
+        await self._kill()
 
     async def restart(self) -> None:
         """Kill and relaunch Chrome. Owner-only; no-op for attachers.
@@ -314,6 +324,8 @@ class ChromeProcess:
         while True:
             try:
                 await asyncio.sleep(MONITOR_INTERVAL_S)
+                if self._idle_stopped:
+                    continue
                 alive = await self._cdp_alive()
                 # Update _healthy FIRST — truthful health beats restart logic.
                 was_healthy = self._healthy

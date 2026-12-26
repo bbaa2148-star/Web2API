@@ -54,10 +54,11 @@ class APIServer:
     """OpenAI-compatible API backed by CDP automation."""
 
     def __init__(
-        self, config: Config, driver: CDPDriver, breakers: BreakerRegistry | None = None
+        self, config: Config, driver: CDPDriver, breakers: BreakerRegistry | None = None, ensure_ready=None
     ) -> None:
         self._config = config
         self._driver = driver
+        self._ensure_ready = ensure_ready
         self._cdp_port = config.chrome.cdp_port
         self._parallel_tabs = config.chatgpt.parallel_tabs
         self._request_count = 0
@@ -84,7 +85,21 @@ class APIServer:
         self.app.router.add_get("/v1/models", self._handle_models)
         self.app.router.add_get("/v1/projects", self._handle_projects)
         self.app.router.add_get("/health", self._handle_health)
+        self.app.router.add_post("/internal/wake", self._handle_wake)
         self.app.router.add_get("/", self._handle_health)
+
+    async def _handle_wake(self, request: web.Request) -> web.Response:
+        """Private loopback wake endpoint used by the paired MCP process."""
+        if request.remote not in ("127.0.0.1", "::1", "localhost"):
+            raise web.HTTPForbidden()
+        if self._ensure_ready is None:
+            return web.json_response({"ok": False, "error": "wake handler unavailable"}, status=503)
+        try:
+            await self._ensure_ready()
+            return web.json_response({"ok": True})
+        except Exception as exc:
+            logger.exception("On-demand browser wake failed")
+            return web.json_response({"ok": False, "error": str(exc)}, status=503)
 
     # ── Auth ──────────────────────────────────────────────────
 
@@ -316,6 +331,10 @@ class APIServer:
             stream,
             full_text,
         )
+
+        # On-demand browser lifecycle: launch Chrome and reconnect after idle shutdown.
+        if self._ensure_ready is not None:
+            await self._ensure_ready()
 
         # Serialize — cross-process lock so MCP + REST don't corrupt each other
         try:
