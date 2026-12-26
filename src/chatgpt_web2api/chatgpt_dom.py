@@ -457,10 +457,12 @@ class ChatGPTDom:
             f"       || document.querySelector('{SEND_BUTTON_BROAD_SELECTOR}');"
             "  if (!btn) return 'no send button';"
             "  if (btn.disabled) return 'button disabled';"
-            "  var evts = ['pointerdown','mousedown','pointerup','mouseup','click'];"
-            "  for (var i = 0; i < evts.length; i++) {"
-            "    btn.dispatchEvent(new MouseEvent(evts[i], {bubbles:true, cancelable:true, view:window}));"
-            "  }"
+            # HTMLElement.click() performs the button's activation behavior,
+            # including the native form-submit path used by the current
+            # ChatGPT composer. A hand-dispatched MouseEvent sequence can fire
+            # listeners without activating the submit button on some sessions.
+            "  btn.focus();"
+            "  btn.click();"
             "  return 'sent';"
             "})()"
         )
