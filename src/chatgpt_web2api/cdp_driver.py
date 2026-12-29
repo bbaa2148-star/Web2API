@@ -1801,23 +1801,47 @@ class CDPDriver:
                     await self._cdp('DOM.setFileInputFiles', {
                         'nodeId': node_id, 'files': file_paths
                     }, timeout=timeout)
-                    resolved = await self._cdp('DOM.resolveNode', {'nodeId': node_id}, timeout=timeout)
-                    object_id = resolved.get('result', {}).get('object', {}).get('objectId')
-                    if not object_id:
-                        continue
-                    inspected = await self._cdp('Runtime.callFunctionOn', {
-                        'objectId': object_id,
-                        'functionDeclaration': "function(){return {connected:this.isConnected,count:this.files.length,names:Array.from(this.files||[]).map(f=>f.name)}}",
-                        'returnByValue': True,
-                    }, timeout=timeout)
-                    last_state = inspected.get('result', {}).get('result', {}).get('value')
-                    if (last_state and last_state.get('connected') and
-                            all(name in last_state.get('names', []) for name in names)):
+                    # React may consume the selected files, replace the labelled
+                    # input, and retain the FileList on a new unlabelled input.
+                    # Inspect every live file input after the change event rather
+                    # than relying on the original node's FileList.
+                    await asyncio.sleep(0.15)
+                    raw_state = await self._js("""(() => JSON.stringify({
+                      files: [...document.querySelectorAll('input[type=file]')]
+                        .flatMap(input => [...input.files].map(file => ({
+                          name: file.name, size: file.size, type: file.type,
+                          connected: input.isConnected
+                        })))
+                    }))()""", timeout=8)
+                    try:
+                        parsed = json.loads(raw_state or '{}')
+                    except Exception:
+                        parsed = {}
+                    selected = parsed.get('files', [])
+                    expected = [
+                        (os.path.basename(path), os.path.getsize(path))
+                        for path in file_paths
+                    ]
+                    retained = all(
+                        any(item.get('name') == name and item.get('size') == size
+                            and item.get('connected') for item in selected)
+                        for name, size in expected
+                    )
+                    last_state = {
+                        'files': selected,
+                        'expected': [{'name': name, 'size': size}
+                                     for name, size in expected],
+                    }
+                    if retained:
                         break
                 except Exception as exc:
-                    logger.debug("attach_files: input node %s was replaced during selection: %s", node_id, exc)
-            if (last_state and last_state.get('connected') and
-                    all(name in last_state.get('names', []) for name in names)):
+                    logger.debug("attach_files: candidate node %s did not retain files: %s", node_id, exc)
+            if last_state and all(
+                any(item.get('name') == name and item.get('size') == size
+                    and item.get('connected') for item in last_state.get('files', []))
+                for name, size in [(os.path.basename(path), os.path.getsize(path))
+                                   for path in file_paths]
+            ):
                 break
             await asyncio.sleep(0.25)
         else:
