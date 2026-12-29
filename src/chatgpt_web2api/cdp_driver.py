@@ -1734,27 +1734,112 @@ class CDPDriver:
             )
 
     async def attach_files(self, file_paths: list[str], timeout: float = 20) -> None:
-        """Attach local files to the active ChatGPT composer using CDP."""
-        if not file_paths: return
-        await self._js("""(() => { const sels=["button[data-testid='composer-plus-btn']","button[aria-label*='Add files and more']","button[aria-label*='Attach']","button[aria-label*='Add files']"]; for(const s of sels){const e=document.querySelector(s);if(e){e.click();return true;}} return false; })()""", timeout=8)
+        """Attach local files and verify the live DOM input accepted them."""
+        if not file_paths:
+            return
+
+        for path in file_paths:
+            if not os.path.isfile(path):
+                raise FileNotFoundError(f"Attachment does not exist: {path}")
+
+        opened = await self._js("""(() => {
+          const sels = ["button[data-testid='composer-plus-btn']",
+            "button[aria-label*='Add files and more']",
+            "button[aria-label*='Attach']", "button[aria-label*='Add files']"];
+          for (const selector of sels) {
+            const element = document.querySelector(selector);
+            if (element) { element.click(); return true; }
+          }
+          return false;
+        })()""", timeout=8)
+        if not opened:
+            raise RuntimeError("ChatGPT attachment menu could not be opened")
         await asyncio.sleep(0.35)
-        await self._js("""(() => { const labels=['Add photos & files','Add files','Upload from computer']; for(const e of document.querySelectorAll('[role=menuitem],button,[role=button]')){const t=(e.innerText||e.getAttribute('aria-label')||'').trim();if(labels.some(x=>t===x)){e.click();return true;}} return false; })()""", timeout=5)
+
+        clicked = await self._js("""(() => {
+          const labels = ['Upload from computer', 'Add photos & files', 'Add files'];
+          for (const element of document.querySelectorAll('[role=menuitem],button,[role=button]')) {
+            const text = (element.innerText || element.getAttribute('aria-label') || '').trim();
+            if (labels.some(label => text.includes(label))) { element.click(); return true; }
+          }
+          return false;
+        })()""", timeout=5)
+        if not clicked:
+            raise RuntimeError("ChatGPT 'Upload from computer' menu item was not found")
         await asyncio.sleep(0.4)
-        doc=await self._cdp('DOM.getDocument',{'depth':-1,'pierce':True},timeout=timeout); root_id=doc.get('result',{}).get('root',{}).get('nodeId')
-        if not root_id: raise RuntimeError('Could not inspect ChatGPT DOM for file input')
-        result=await self._cdp('DOM.querySelector',{'nodeId':root_id,'selector':"input[type='file']"},timeout=timeout); node_id=result.get('result',{}).get('nodeId')
-        if not node_id: raise RuntimeError('ChatGPT file input was not found after opening attachment menu')
-        await self._cdp('DOM.setFileInputFiles',{'nodeId':node_id,'files':file_paths},timeout=timeout)
-        names=[p.rsplit('/',1)[-1] for p in file_paths]; deadline=time.monotonic()+timeout
-        while time.monotonic()<deadline:
-            state=await self._js("""(() => {const inputs=[...document.querySelectorAll('input[type=file]')];const selected=inputs.flatMap(i=>[...i.files].map(f=>f.name));const text=(document.body?.innerText||'').slice(-5000);return JSON.stringify({selected,text});})()""",timeout=8)
-            try: info=json.loads(state or '{}')
-            except Exception: info={'selected':[],'text':state}
-            if all(n in info.get('selected',[]) or n in info.get('text','') for n in names):
+
+        names = [os.path.basename(path) for path in file_paths]
+        last_state = None
+        # ChatGPT can replace its hidden file input during the menu transition.
+        # Re-query on every attempt and verify the exact live DOM node, not only
+        # the CDP command acknowledgement (which can be empty on success).
+        for attempt in range(3):
+            last_state = None
+            doc = await self._cdp('DOM.getDocument', {'depth': -1, 'pierce': True}, timeout=timeout)
+            root_id = doc.get('result', {}).get('root', {}).get('nodeId')
+            if not root_id:
+                raise RuntimeError('Could not inspect ChatGPT DOM for file input')
+            found = await self._cdp('DOM.querySelectorAll', {
+                'nodeId': root_id, 'selector': "input[type='file']"
+            }, timeout=timeout)
+            node_ids = found.get('result', {}).get('nodeIds', [])
+            candidates = []
+            for node_id in node_ids:
+                described = await self._cdp('DOM.describeNode', {'nodeId': node_id}, timeout=timeout)
+                node = described.get('result', {}).get('node', {})
+                attrs = node.get('attributes', [])
+                attributes = dict(zip(attrs[::2], attrs[1::2]))
+                label = attributes.get('aria-label', '')
+                candidates.append((0 if label == 'Attach files' else
+                                   1 if 'attach' in label.lower() else 2, node_id))
+            candidates.sort()
+            if not candidates:
+                raise RuntimeError('ChatGPT file input was not found after opening attachment menu')
+
+            for _, node_id in candidates:
+                try:
+                    await self._cdp('DOM.setFileInputFiles', {
+                        'nodeId': node_id, 'files': file_paths
+                    }, timeout=timeout)
+                    resolved = await self._cdp('DOM.resolveNode', {'nodeId': node_id}, timeout=timeout)
+                    object_id = resolved.get('result', {}).get('object', {}).get('objectId')
+                    if not object_id:
+                        continue
+                    inspected = await self._cdp('Runtime.callFunctionOn', {
+                        'objectId': object_id,
+                        'functionDeclaration': "function(){return {connected:this.isConnected,count:this.files.length,names:Array.from(this.files||[]).map(f=>f.name)}}",
+                        'returnByValue': True,
+                    }, timeout=timeout)
+                    last_state = inspected.get('result', {}).get('result', {}).get('value')
+                    if (last_state and last_state.get('connected') and
+                            all(name in last_state.get('names', []) for name in names)):
+                        break
+                except Exception as exc:
+                    logger.debug("attach_files: input node %s was replaced during selection: %s", node_id, exc)
+            if (last_state and last_state.get('connected') and
+                    all(name in last_state.get('names', []) for name in names)):
+                break
+            await asyncio.sleep(0.25)
+        else:
+            raise RuntimeError(
+                "ChatGPT did not retain the selected files in a connected file input; "
+                f"last input state: {last_state!r}"
+            )
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            state = await self._js("""(() => {
+              const selected = [...document.querySelectorAll('input[type=file]')]
+                .flatMap(input => [...input.files].map(file => file.name));
+              const text = (document.body?.innerText || '').slice(-5000);
+              return JSON.stringify({selected, text});
+            })()""", timeout=8)
+            try:
+                info = json.loads(state or '{}')
+            except Exception:
+                info = {'selected': [], 'text': state}
+            if all(name in info.get('selected', []) or name in info.get('text', '') for name in names):
                 total_bytes = sum(os.path.getsize(path) for path in file_paths)
-                # ChatGPT renders the attachment tile before its upload is
-                # necessarily ready to submit. Give the web uploader time to
-                # finish; large files receive a proportionally longer settle.
                 settle_seconds = min(30.0, max(8.0, (total_bytes / (1024 * 1024)) * 1.5))
                 logger.info(
                     "Attachment previews confirmed; allowing %.1fs for ChatGPT upload completion",
