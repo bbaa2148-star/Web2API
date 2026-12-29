@@ -12,6 +12,8 @@ async def test_attach_files_accepts_file_transferred_to_replacement_input(tmp_pa
     attachment.write_text("sample")
     driver = object.__new__(CDPDriver)
     state = json.dumps({
+        "selected": ["sample.txt"],
+        "text": "",
         "files": [{
             "name": "sample.txt",
             "size": attachment.stat().st_size,
