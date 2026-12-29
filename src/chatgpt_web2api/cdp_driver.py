@@ -1797,10 +1797,10 @@ class CDPDriver:
                 raise RuntimeError('ChatGPT file input was not found after opening attachment menu')
 
             for _, node_id in candidates:
-                await self._cdp('DOM.setFileInputFiles', {
-                    'nodeId': node_id, 'files': file_paths
-                }, timeout=timeout)
                 try:
+                    await self._cdp('DOM.setFileInputFiles', {
+                        'nodeId': node_id, 'files': file_paths
+                    }, timeout=timeout)
                     resolved = await self._cdp('DOM.resolveNode', {'nodeId': node_id}, timeout=timeout)
                     object_id = resolved.get('result', {}).get('object', {}).get('objectId')
                     if not object_id:
